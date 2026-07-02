@@ -1,0 +1,239 @@
+module StablecoinTests where
+
+import Daml.Script
+import Stablecoin.Core
+import Stablecoin.Compliance
+
+-- Shared fixture: issuer, regulator, two KYC'd holders, one outsider.
+data Fixture = Fixture with
+    issuer    : Party
+    regulator : Party
+    alice     : Party
+    bob       : Party
+    eve       : Party
+    configCid : ContractId IssuerConfig
+    supplyCid : ContractId SupplyState
+    aliceAcct : ContractId Account
+    bobAcct   : ContractId Account
+    aliceKyc  : ContractId KycApproval
+    bobKyc    : ContractId KycApproval
+  deriving (Eq, Show)
+
+setup : Script Fixture
+setup = script do
+  issuer    <- allocateParty "Issuer"
+  regulator <- allocateParty "Regulator"
+  alice     <- allocateParty "Alice"
+  bob       <- allocateParty "Bob"
+  eve       <- allocateParty "Eve"
+
+  configCid <- submit issuer do
+    createCmd IssuerConfig with
+      issuer; regulator
+      symbol    = "USDC-C"
+      supplyCap = 1000000.0
+
+  supplyCid <- submit issuer do
+    createCmd SupplyState with
+      issuer; regulator
+      symbol      = "USDC-C"
+      totalSupply = 0.0
+
+  -- Propose-accept onboarding: mutual consent, no off-chain steps.
+  aliceProp <- submit issuer do
+    createCmd AccountProposal with issuer; owner = alice; symbol = "USDC-C"
+  aliceAcct <- submit alice do
+    exerciseCmd aliceProp AccountProposal_Accept
+
+  bobProp <- submit issuer do
+    createCmd AccountProposal with issuer; owner = bob; symbol = "USDC-C"
+  bobAcct <- submit bob do
+    exerciseCmd bobProp AccountProposal_Accept
+
+  aliceKyc <- submit issuer do
+    createCmd KycApproval with issuer; subject = alice
+  bobKyc <- submit issuer do
+    createCmd KycApproval with issuer; subject = bob
+
+  pure Fixture with
+    issuer; regulator; alice; bob; eve
+    configCid; supplyCid; aliceAcct; bobAcct; aliceKyc; bobKyc
+
+-- ============================================================
+-- Happy path: mint -> transfer (with change) -> accept -> burn
+-- ============================================================
+fullLifecycle : Script ()
+fullLifecycle = script do
+  f <- setup
+
+  -- Mint 1000 to Alice.
+  aliceHolding <- submit f.issuer do
+    exerciseCmd f.aliceAcct Account_Credit with
+      amount    = 1000.0
+      supplyCid = f.supplyCid
+      configCid = f.configCid
+
+  Some h1 <- queryContractId f.alice aliceHolding
+  assertMsg "minted amount" (h1.amount == 1000.0)
+  assertMsg "minted unlocked" (h1.locker == f.alice)
+
+  -- Alice sends 250 to Bob; 750 comes back as change.
+  result <- submit f.alice do
+    exerciseCmd aliceHolding Holding_Transfer with
+      recipient = f.bob
+      qty       = 250.0
+
+  Some changeCid <- pure result.changeCid
+  Some change <- queryContractId f.alice changeCid
+  assertMsg "change amount" (change.amount == 750.0)
+
+  -- Bob accepts by presenting his KYC token.
+  bobHolding <- submit f.bob do
+    exerciseCmd result.instructionCid TransferInstruction_Accept with
+      kycCid = f.bobKyc
+
+  Some h2 <- queryContractId f.bob bobHolding
+  assertMsg "received amount" (h2.amount == 250.0)
+
+  -- Supply is untouched by transfers: mint delta only.
+  supplies <- query @SupplyState f.issuer
+  assertMsg "one supply state" (length supplies == 1)
+  let (currentSupplyCid, s) :: _ = supplies
+  assertMsg "supply after mint" (s.totalSupply == 1000.0)
+
+  -- Bob redeems (burns) his 250.
+  _ <- submit f.bob do
+    exerciseCmd f.bobAcct Account_Burn with
+      holdingCid = bobHolding
+      supplyCid  = currentSupplyCid
+      configCid  = f.configCid
+
+  supplies2 <- query @SupplyState f.issuer
+  let (_, s2) :: _ = supplies2
+  assertMsg "supply after burn" (s2.totalSupply == 750.0)
+
+  -- Regulator sees the full audit trail without signing anything.
+  events <- query @AuditEvent f.regulator
+  assertMsg "regulator sees mint and burn" (length events == 2)
+
+  pure ()
+
+-- ============================================================
+-- Reject and Withdraw both refund the sender in full
+-- ============================================================
+refundPaths : Script ()
+refundPaths = script do
+  f <- setup
+  holding <- submit f.issuer do
+    exerciseCmd f.aliceAcct Account_Credit with
+      amount = 100.0; supplyCid = f.supplyCid; configCid = f.configCid
+
+  -- Bob rejects: funds return to Alice.
+  r1 <- submit f.alice do
+    exerciseCmd holding Holding_Transfer with recipient = f.bob; qty = 100.0
+  refund1 <- submit f.bob do
+    exerciseCmd r1.instructionCid TransferInstruction_Reject
+  Some back1 <- queryContractId f.alice refund1
+  assertMsg "full refund on reject" (back1.amount == 100.0 && back1.owner == f.alice)
+
+  -- Alice withdraws an ignored instruction: no stranded funds.
+  r2 <- submit f.alice do
+    exerciseCmd refund1 Holding_Transfer with recipient = f.bob; qty = 40.0
+  refund2 <- submit f.alice do
+    exerciseCmd r2.instructionCid TransferInstruction_Withdraw
+  Some back2 <- queryContractId f.alice refund2
+  assertMsg "full refund on withdraw" (back2.amount == 40.0)
+  pure ()
+
+-- ============================================================
+-- Freeze blocks transfer AND burn; unfreeze restores both
+-- ============================================================
+freezeLifecycle : Script ()
+freezeLifecycle = script do
+  f <- setup
+  holding <- submit f.issuer do
+    exerciseCmd f.aliceAcct Account_Credit with
+      amount = 500.0; supplyCid = f.supplyCid; configCid = f.configCid
+
+  frozen <- submit f.issuer do
+    exerciseCmd holding Holding_Freeze with configCid = f.configCid
+
+  submitMustFail f.alice do
+    exerciseCmd frozen Holding_Transfer with recipient = f.bob; qty = 10.0
+
+  supplies <- query @SupplyState f.issuer
+  let (currentSupplyCid, _) :: _ = supplies
+  submitMustFail f.alice do
+    exerciseCmd f.aliceAcct Account_Burn with
+      holdingCid = frozen; supplyCid = currentSupplyCid; configCid = f.configCid
+
+  thawed <- submit f.issuer do
+    exerciseCmd frozen Holding_Unfreeze with configCid = f.configCid
+
+  _ <- submit f.alice do
+    exerciseCmd thawed Holding_Transfer with recipient = f.bob; qty = 10.0
+  pure ()
+
+-- ============================================================
+-- Authorization boundaries — every one must be rejected
+-- ============================================================
+authorizationBoundaries : Script ()
+authorizationBoundaries = script do
+  f <- setup
+
+  -- Alice cannot mint to herself: Account_Credit controller is issuer.
+  submitMustFail f.alice do
+    exerciseCmd f.aliceAcct Account_Credit with
+      amount = 1.0; supplyCid = f.supplyCid; configCid = f.configCid
+
+  -- Minting over the supply cap is rejected inside SupplyState_Adjust.
+  submitMustFail f.issuer do
+    exerciseCmd f.aliceAcct Account_Credit with
+      amount = 1000001.0; supplyCid = f.supplyCid; configCid = f.configCid
+
+  holding <- submit f.issuer do
+    exerciseCmd f.aliceAcct Account_Credit with
+      amount = 100.0; supplyCid = f.supplyCid; configCid = f.configCid
+
+  -- Neither party can unilaterally archive a dual-signatory Holding.
+  submitMustFail f.issuer do archiveCmd holding
+  submitMustFail f.alice  do archiveCmd holding
+
+  -- Bob cannot spend Alice's holding: Transfer controller is owner.
+  submitMustFail f.bob do
+    exerciseCmd holding Holding_Transfer with recipient = f.bob; qty = 10.0
+
+  -- Overspend is rejected by the balance assertion.
+  submitMustFail f.alice do
+    exerciseCmd holding Holding_Transfer with recipient = f.bob; qty = 100.01
+
+  -- Un-KYC'd Eve cannot accept: her only option is someone else's
+  -- token, which fails visibility/subject checks.
+  r <- submit f.alice do
+    exerciseCmd holding Holding_Transfer with recipient = f.eve; qty = 25.0
+  submitMustFail f.eve do
+    exerciseCmd r.instructionCid TransferInstruction_Accept with
+      kycCid = f.bobKyc
+
+  -- Bob cannot accept an instruction addressed to Eve.
+  submitMustFail f.bob do
+    exerciseCmd r.instructionCid TransferInstruction_Accept with
+      kycCid = f.bobKyc
+
+  -- Alice recovers her stranded 25.
+  _ <- submit f.alice do
+    exerciseCmd r.instructionCid TransferInstruction_Withdraw
+
+  -- KYC revocation instantly invalidates acceptance.
+  Some changeCid <- pure r.changeCid
+  r2 <- submit f.alice do
+    exerciseCmd changeCid Holding_Transfer with recipient = f.bob; qty = 5.0
+  submit f.issuer do
+    exerciseCmd f.bobKyc KycApproval_Revoke
+  submitMustFail f.bob do
+    exerciseCmd r2.instructionCid TransferInstruction_Accept with
+      kycCid = f.bobKyc
+  _ <- submit f.alice do
+    exerciseCmd r2.instructionCid TransferInstruction_Withdraw
+
+  pure ()

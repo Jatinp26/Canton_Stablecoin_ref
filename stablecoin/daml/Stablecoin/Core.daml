@@ -1,0 +1,306 @@
+module Stablecoin.Core where
+
+import Stablecoin.Types
+import Stablecoin.Compliance
+
+-- ============================================================
+-- 1. IssuerConfig — immutable configuration (sharded design, layer 1)
+-- ============================================================
+-- Never rewritten after creation, so it never conflicts. Every choice
+-- that needs the cap, symbol, or regulator fetches this by cid and
+-- asserts the issuer matches, preventing config-substitution attacks.
+
+template IssuerConfig
+  with
+    issuer    : Party
+    regulator : Party
+    symbol    : Text
+    supplyCap : Decimal
+  where
+    signatory issuer
+    observer  regulator
+    ensure supplyCap > 0.0 && symbol /= ""
+
+-- ============================================================
+-- 2. SupplyState — the hot singleton (sharded design, layer 2)
+-- ============================================================
+-- The single serialization point. It carries ONLY the aggregate total;
+-- Holdings are the source of truth for funds. Every adjustment asserts
+-- the invariants in the same transaction that performs the write, so a
+-- future code bug becomes an immediate ledger rejection, not drift.
+
+template SupplyState
+  with
+    issuer      : Party
+    regulator   : Party
+    symbol      : Text
+    totalSupply : Decimal
+  where
+    signatory issuer
+    observer  regulator
+    ensure totalSupply >= 0.0
+
+    -- Consuming: archive-and-recreate is the update pattern.
+    choice SupplyState_Adjust : ContractId SupplyState
+      with
+        delta     : Decimal
+        configCid : ContractId IssuerConfig
+      controller issuer
+      do
+        config <- fetch configCid
+        assertMsg "config issuer mismatch" (config.issuer == issuer)
+        assertMsg "config symbol mismatch" (config.symbol == symbol)
+        let newTotal = totalSupply + delta
+        assertMsg "supply cannot go negative" (newTotal >= 0.0)
+        assertMsg ("supply cap exceeded: " <> show config.supplyCap)
+          (newTotal <= config.supplyCap)
+        create this with totalSupply = newTotal
+
+-- ============================================================
+-- 3. Account — propose-accept onboarding, then dual-authority hub
+-- ============================================================
+-- The Account is signed by BOTH issuer and owner. That is the entire
+-- trick: any choice exercised on it carries both authorities into its
+-- consequences, which is exactly what creating a dual-signatory
+-- Holding requires. Opening an account IS the issuer's KYC act.
+
+template AccountProposal
+  with
+    issuer    : Party
+    owner     : Party
+    symbol    : Text
+  where
+    signatory issuer
+    observer  owner   -- owner must observe a contract they don't sign
+
+    choice AccountProposal_Accept : ContractId Account
+      controller owner
+      do
+        -- Authorization: owner (actor) + issuer (proposal signatory)
+        -- covers both required signatories of Account.
+        create Account with issuer; owner; symbol
+
+    choice AccountProposal_Reject : ()
+      controller owner
+      do return ()
+
+    choice AccountProposal_Withdraw : ()
+      controller issuer
+      do return ()
+
+template Account
+  with
+    issuer : Party
+    owner  : Party
+    symbol : Text
+  where
+    signatory issuer, owner
+
+    -- Mint. Controller is the issuer, but the consequences are
+    -- authorized by issuer (actor) + issuer, owner (Account
+    -- signatories) — so the dual-signatory Holding can be created
+    -- without a fresh round-trip to the owner.
+    --
+    -- Delta conservation: the SAME `amount` value adjusts the
+    -- aggregate and creates the Holding inside one choice, so the
+    -- supply delta equals the source-of-truth change by construction.
+    nonconsuming choice Account_Credit : ContractId Holding
+      with
+        amount    : Decimal
+        supplyCid : ContractId SupplyState
+        configCid : ContractId IssuerConfig
+      controller issuer
+      do
+        assertMsg "mint amount must be positive" (amount > 0.0)
+        config <- fetch configCid
+        assertMsg "config issuer mismatch" (config.issuer == issuer)
+        _ <- exercise supplyCid SupplyState_Adjust with
+          delta = amount
+          configCid
+        holdingCid <- create Holding with
+          issuer
+          owner
+          symbol
+          amount
+          locker = owner   -- unlocked: locker == owner
+        _ <- create AuditEvent with
+          issuer
+          regulator = config.regulator
+          kind = AK_Mint
+          symbol
+          amount
+          subject = owner
+        pure holdingCid
+
+    -- Burn. Controller is the OWNER: redemption is the holder's right.
+    -- Archiving the Holding needs issuer + owner; both are in scope
+    -- (owner as actor, issuer + owner as Account signatories).
+    nonconsuming choice Account_Burn : ContractId SupplyState
+      with
+        holdingCid : ContractId Holding
+        supplyCid  : ContractId SupplyState
+        configCid  : ContractId IssuerConfig
+      controller owner
+      do
+        holding <- fetch holdingCid
+        assertMsg "holding owner mismatch"  (holding.owner  == owner)
+        assertMsg "holding issuer mismatch" (holding.issuer == issuer)
+        assertMsg "holding symbol mismatch" (holding.symbol == symbol)
+        assertMsg "cannot burn a frozen holding"
+          (holding.locker == holding.owner)
+        config <- fetch configCid
+        assertMsg "config issuer mismatch" (config.issuer == issuer)
+        archive holdingCid
+        newSupplyCid <- exercise supplyCid SupplyState_Adjust with
+          delta = negate holding.amount
+          configCid
+        _ <- create AuditEvent with
+          issuer
+          regulator = config.regulator
+          kind = AK_Burn
+          symbol
+          amount = holding.amount
+          subject = owner
+        pure newSupplyCid
+
+-- ============================================================
+-- 4. Holding — the asset, with locking for regulatory freeze
+-- ============================================================
+-- Dual-signatory: neither party can unilaterally archive it, so the
+-- issuer cannot vaporize customer funds and the owner cannot destroy
+-- the issuer's liability record. Locking follows the state-change
+-- variant: locker == owner means unlocked.
+
+data TransferResult = TransferResult with
+    instructionCid : ContractId TransferInstruction
+    changeCid      : Optional (ContractId Holding)
+  deriving (Eq, Show)
+
+template Holding
+  with
+    issuer : Party
+    owner  : Party
+    symbol : Text
+    amount : Decimal
+    locker : Party
+  where
+    signatory issuer, owner
+    observer  locker
+    ensure amount > 0.0
+
+    -- Consuming: the source holding is archived; `qty` moves into an
+    -- in-flight TransferInstruction and the remainder (if any) comes
+    -- back as a change Holding. Total value is conserved across the
+    -- instruction + change — no path mints or destroys units.
+    choice Holding_Transfer : TransferResult
+      with
+        recipient : Party
+        qty       : Decimal
+      controller owner
+      do
+        assertMsg "cannot transfer a frozen holding" (locker == owner)
+        assertMsg "transfer quantity must be positive" (qty > 0.0)
+        assertMsg ("insufficient balance: " <> show amount) (qty <= amount)
+        assertMsg "cannot transfer to self" (recipient /= owner)
+        mChange <-
+          if qty < amount
+            then do
+              cid <- create this with amount = amount - qty
+              pure (Some cid)
+            else pure None
+        instructionCid <- create TransferInstruction with
+          issuer
+          sender = owner
+          recipient
+          symbol
+          amount = qty
+        pure TransferResult with instructionCid; changeCid = mChange
+
+    choice Holding_Freeze : ContractId Holding
+      with configCid : ContractId IssuerConfig
+      controller issuer
+      do
+        assertMsg "already frozen" (locker == owner)
+        config <- fetch configCid
+        assertMsg "config issuer mismatch" (config.issuer == issuer)
+        _ <- create AuditEvent with
+          issuer
+          regulator = config.regulator
+          kind = AK_Freeze
+          symbol
+          amount
+          subject = owner
+        create this with locker = issuer
+
+    choice Holding_Unfreeze : ContractId Holding
+      with configCid : ContractId IssuerConfig
+      controller issuer
+      do
+        assertMsg "not frozen" (locker /= owner)
+        config <- fetch configCid
+        assertMsg "config issuer mismatch" (config.issuer == issuer)
+        _ <- create AuditEvent with
+          issuer
+          regulator = config.regulator
+          kind = AK_Unfreeze
+          symbol
+          amount
+          subject = owner
+        create this with locker = owner
+
+-- ============================================================
+-- 5. TransferInstruction — propose-accept with KYC gate
+-- ============================================================
+-- Signed by issuer + sender (both were in scope when Holding_Transfer
+-- created it). The recipient accepts by presenting a live KycApproval;
+-- the ledger verifies its existence and authenticity by fetch. Accept,
+-- Reject, AND Withdraw are all present — without Withdraw the sender's
+-- funds would be stranded in an ignored instruction forever.
+
+template TransferInstruction
+  with
+    issuer    : Party
+    sender    : Party
+    recipient : Party
+    symbol    : Text
+    amount    : Decimal
+  where
+    signatory issuer, sender
+    observer  recipient
+    ensure amount > 0.0 && sender /= recipient
+
+    choice TransferInstruction_Accept : ContractId Holding
+      with kycCid : ContractId KycApproval
+      controller recipient
+      do
+        kyc <- fetch kycCid
+        assertMsg "KYC issuer mismatch"  (kyc.issuer  == issuer)
+        assertMsg "KYC subject mismatch" (kyc.subject == recipient)
+        -- Authorization: recipient (actor) + issuer, sender
+        -- (instruction signatories) covers the new Holding's
+        -- signatories {issuer, recipient}.
+        create Holding with
+          issuer
+          owner = recipient
+          symbol
+          amount
+          locker = recipient
+
+    choice TransferInstruction_Reject : ContractId Holding
+      controller recipient
+      do refundToSender this
+
+    choice TransferInstruction_Withdraw : ContractId Holding
+      controller sender
+      do refundToSender this
+
+-- Pure-ish helper kept at top level per the skill's formatting rules:
+-- choice bodies stay readable, and the refund logic exists exactly once.
+refundToSender : TransferInstruction -> Update (ContractId Holding)
+refundToSender instruction =
+  create Holding with
+    issuer = instruction.issuer
+    owner  = instruction.sender
+    symbol = instruction.symbol
+    amount = instruction.amount
+    locker = instruction.sender

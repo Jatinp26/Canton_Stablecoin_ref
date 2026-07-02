@@ -1,0 +1,44 @@
+module Stablecoin.Compliance where
+
+import Stablecoin.Types
+
+-- ============================================================
+-- Authorization token pattern (on-ledger KYC whitelist)
+-- ============================================================
+-- Signed by the issuer; requiring it as a choice argument makes the
+-- ledger itself verify the approval exists and is authentic. No
+-- off-chain database call needed. Revocation archives the token,
+-- which instantly invalidates every workflow that requires it.
+
+template KycApproval
+  with
+    issuer  : Party
+    subject : Party
+  where
+    signatory issuer
+    observer  subject
+
+    choice KycApproval_Revoke : ()
+      controller issuer
+      do return ()
+
+-- ============================================================
+-- Observable event pattern (immutable audit record)
+-- ============================================================
+-- No choices: once created it can only be archived by its signatory,
+-- and every mint/burn/freeze leaves one behind. The regulator is an
+-- observer, so supervision happens by ledger visibility rather than
+-- by reporting pipelines.
+
+template AuditEvent
+  with
+    issuer    : Party
+    regulator : Party
+    kind      : AuditKind
+    symbol    : Text
+    amount    : Decimal
+    subject   : Party
+  where
+    signatory issuer
+    observer  regulator
+    ensure amount > 0.0

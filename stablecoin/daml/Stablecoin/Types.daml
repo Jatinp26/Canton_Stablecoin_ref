@@ -1,0 +1,17 @@
+module Stablecoin.Types where
+
+-- Prefer ADTs over Text for status/kind fields: typos become compile errors.
+-- Constructors are prefixed (AK_) to avoid ambiguity across the package.
+data AuditKind
+  = AK_Mint
+  | AK_Burn
+  | AK_Freeze
+  | AK_Unfreeze
+  deriving (Eq, Show)
+
+describeAuditKind : AuditKind -> Text
+describeAuditKind k = case k of
+  AK_Mint     -> "Mint"
+  AK_Burn     -> "Burn"
+  AK_Freeze   -> "Freeze"
+  AK_Unfreeze -> "Unfreeze"
