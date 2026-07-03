@@ -3,13 +3,6 @@ module Stablecoin.Core where
 import Stablecoin.Types
 import Stablecoin.Compliance
 
--- ============================================================
--- 1. IssuerConfig — immutable configuration (sharded design, layer 1)
--- ============================================================
--- Never rewritten after creation, so it never conflicts. Every choice
--- that needs the cap, symbol, or regulator fetches this by cid and
--- asserts the issuer matches, preventing config-substitution attacks.
-
 template IssuerConfig
   with
     issuer    : Party
@@ -20,14 +13,6 @@ template IssuerConfig
     signatory issuer
     observer  regulator
     ensure supplyCap > 0.0 && symbol /= ""
-
--- ============================================================
--- 2. SupplyState — the hot singleton (sharded design, layer 2)
--- ============================================================
--- The single serialization point. It carries ONLY the aggregate total;
--- Holdings are the source of truth for funds. Every adjustment asserts
--- the invariants in the same transaction that performs the write, so a
--- future code bug becomes an immediate ledger rejection, not drift.
 
 template SupplyState
   with
@@ -40,7 +25,6 @@ template SupplyState
     observer  regulator
     ensure totalSupply >= 0.0
 
-    -- Consuming: archive-and-recreate is the update pattern.
     choice SupplyState_Adjust : ContractId SupplyState
       with
         delta     : Decimal
@@ -56,14 +40,6 @@ template SupplyState
           (newTotal <= config.supplyCap)
         create this with totalSupply = newTotal
 
--- ============================================================
--- 3. Account — propose-accept onboarding, then dual-authority hub
--- ============================================================
--- The Account is signed by BOTH issuer and owner. That is the entire
--- trick: any choice exercised on it carries both authorities into its
--- consequences, which is exactly what creating a dual-signatory
--- Holding requires. Opening an account IS the issuer's KYC act.
-
 template AccountProposal
   with
     issuer    : Party
@@ -71,13 +47,11 @@ template AccountProposal
     symbol    : Text
   where
     signatory issuer
-    observer  owner   -- owner must observe a contract they don't sign
+    observer  owner   
 
     choice AccountProposal_Accept : ContractId Account
       controller owner
       do
-        -- Authorization: owner (actor) + issuer (proposal signatory)
-        -- covers both required signatories of Account.
         create Account with issuer; owner; symbol
 
     choice AccountProposal_Reject : ()
@@ -96,14 +70,6 @@ template Account
   where
     signatory issuer, owner
 
-    -- Mint. Controller is the issuer, but the consequences are
-    -- authorized by issuer (actor) + issuer, owner (Account
-    -- signatories) — so the dual-signatory Holding can be created
-    -- without a fresh round-trip to the owner.
-    --
-    -- Delta conservation: the SAME `amount` value adjusts the
-    -- aggregate and creates the Holding inside one choice, so the
-    -- supply delta equals the source-of-truth change by construction.
     nonconsuming choice Account_Credit : ContractId Holding
       with
         amount    : Decimal
@@ -132,9 +98,6 @@ template Account
           subject = owner
         pure holdingCid
 
-    -- Burn. Controller is the OWNER: redemption is the holder's right.
-    -- Archiving the Holding needs issuer + owner; both are in scope
-    -- (owner as actor, issuer + owner as Account signatories).
     nonconsuming choice Account_Burn : ContractId SupplyState
       with
         holdingCid : ContractId Holding
@@ -163,14 +126,6 @@ template Account
           subject = owner
         pure newSupplyCid
 
--- ============================================================
--- 4. Holding — the asset, with locking for regulatory freeze
--- ============================================================
--- Dual-signatory: neither party can unilaterally archive it, so the
--- issuer cannot vaporize customer funds and the owner cannot destroy
--- the issuer's liability record. Locking follows the state-change
--- variant: locker == owner means unlocked.
-
 data TransferResult = TransferResult with
     instructionCid : ContractId TransferInstruction
     changeCid      : Optional (ContractId Holding)
@@ -188,10 +143,6 @@ template Holding
     observer  locker
     ensure amount > 0.0
 
-    -- Consuming: the source holding is archived; `qty` moves into an
-    -- in-flight TransferInstruction and the remainder (if any) comes
-    -- back as a change Holding. Total value is conserved across the
-    -- instruction + change — no path mints or destroys units.
     choice Holding_Transfer : TransferResult
       with
         recipient : Party
@@ -248,15 +199,6 @@ template Holding
           subject = owner
         create this with locker = owner
 
--- ============================================================
--- 5. TransferInstruction — propose-accept with KYC gate
--- ============================================================
--- Signed by issuer + sender (both were in scope when Holding_Transfer
--- created it). The recipient accepts by presenting a live KycApproval;
--- the ledger verifies its existence and authenticity by fetch. Accept,
--- Reject, AND Withdraw are all present — without Withdraw the sender's
--- funds would be stranded in an ignored instruction forever.
-
 template TransferInstruction
   with
     issuer    : Party
@@ -276,9 +218,6 @@ template TransferInstruction
         kyc <- fetch kycCid
         assertMsg "KYC issuer mismatch"  (kyc.issuer  == issuer)
         assertMsg "KYC subject mismatch" (kyc.subject == recipient)
-        -- Authorization: recipient (actor) + issuer, sender
-        -- (instruction signatories) covers the new Holding's
-        -- signatories {issuer, recipient}.
         create Holding with
           issuer
           owner = recipient
@@ -294,8 +233,6 @@ template TransferInstruction
       controller sender
       do refundToSender this
 
--- Pure-ish helper kept at top level per the skill's formatting rules:
--- choice bodies stay readable, and the refund logic exists exactly once.
 refundToSender : TransferInstruction -> Update (ContractId Holding)
 refundToSender instruction =
   create Holding with

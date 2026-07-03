@@ -1,7 +1,5 @@
 module Stablecoin.Types where
 
--- Prefer ADTs over Text for status/kind fields: typos become compile errors.
--- Constructors are prefixed (AK_) to avoid ambiguity across the package.
 data AuditKind
   = AK_Mint
   | AK_Burn
