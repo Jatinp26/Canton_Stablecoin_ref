@@ -24,6 +24,10 @@ dpm test
 dpm studio 
 ```
 
+## Design
+
+<img width="550" height="400" alt="stablecoin_transfer_authorization_flow" src="https://github.com/user-attachments/assets/70156f3a-2268-47f1-8d7d-7e160c15cee1" />
+
 ## Resources
 
 - **Docs:** https://docs.canton.network
